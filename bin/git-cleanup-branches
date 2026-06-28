@@ -1,0 +1,367 @@
+#!/usr/bin/env bash
+
+set -u
+set -o pipefail
+
+readonly EXIT_NOT_REPO=1
+readonly EXIT_GIT_FAILED=2
+readonly EXIT_IGNORE_FAILED=3
+readonly EXIT_USAGE=64
+readonly EXIT_DELETE_FAILED=4
+
+mode="dry-run"
+verbose=0
+repo_root=""
+git_dir=""
+current_branch=""
+default_branch=""
+ignore_file=""
+log_file=""
+had_error=0
+
+protected_patterns=()
+branches_to_delete=()
+deleted_branches=()
+failed_branches=()
+unmerged_branches=()
+protected_branches=()
+current_skipped_branches=()
+verbose_lines=()
+
+usage() {
+  cat <<'USAGE'
+Usage: git cleanup-branches [--dry-run|--run] [--verbose] [--help]
+
+Safely clean local Git branches that are merged into the default branch.
+
+Options:
+  --dry-run   Show branches that would be deleted. This is the default.
+  --run       Delete eligible branches with "git branch -d".
+  --verbose   Show branch classification details.
+  --help      Show this help.
+
+Protection rules are read from .branch-clean-ignore at the repository root.
+Blank lines and lines starting with "#" are ignored. Patterns use Bash glob
+matching, for example:
+
+  main
+  docs
+  feature/base
+  feature/base/*
+  release/*
+USAGE
+}
+
+die() {
+  local code="$1"
+  shift
+  echo "error: $*" >&2
+  if [[ -n "${log_file}" ]]; then
+    {
+      echo
+      echo "error: $*"
+    } >>"${log_file}" 2>/dev/null || true
+  fi
+  exit "${code}"
+}
+
+run_git() {
+  local output
+  if ! output="$(git "$@" 2>&1)"; then
+    die "${EXIT_GIT_FAILED}" "git $* failed: ${output}"
+  fi
+  printf '%s\n' "${output}"
+}
+
+verbose_log() {
+  if [[ "${verbose}" -eq 1 ]]; then
+    verbose_lines+=("$*")
+  fi
+}
+
+append_unique() {
+  local value="$1"
+  shift
+  local existing
+  for existing in "$@"; do
+    [[ "${existing}" == "${value}" ]] && return 1
+  done
+  return 0
+}
+
+print_list() {
+  local title="$1"
+  shift
+  echo "${title}:"
+  if [[ "$#" -eq 0 ]]; then
+    echo "  (none)"
+    return
+  fi
+
+  local item
+  for item in "$@"; do
+    echo "  ${item}"
+  done
+}
+
+write_list() {
+  local title="$1"
+  shift
+  echo "${title}:"
+  if [[ "$#" -eq 0 ]]; then
+    echo "  (none)"
+    return
+  fi
+
+  local item
+  for item in "$@"; do
+    echo "  ${item}"
+  done
+}
+
+parse_args() {
+  local arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --dry-run)
+        mode="dry-run"
+        ;;
+      --run)
+        mode="run"
+        ;;
+      --verbose)
+        verbose=1
+        ;;
+      --help|-h)
+        usage
+        exit 0
+        ;;
+      *)
+        usage >&2
+        exit "${EXIT_USAGE}"
+        ;;
+    esac
+  done
+}
+
+init_repo() {
+  local inside
+  inside="$(git rev-parse --is-inside-work-tree 2>/dev/null)" || die "${EXIT_NOT_REPO}" "not a Git repository"
+  [[ "${inside}" == "true" ]] || die "${EXIT_NOT_REPO}" "not a Git repository"
+
+  repo_root="$(run_git rev-parse --show-toplevel)"
+  git_dir="$(run_git rev-parse --git-dir)"
+  current_branch="$(run_git branch --show-current)"
+  [[ -n "${current_branch}" ]] || die "${EXIT_GIT_FAILED}" "detached HEAD is not supported"
+
+  if [[ "${git_dir}" != /* && ! "${git_dir}" =~ ^[A-Za-z]:[/\\] ]]; then
+    git_dir="${repo_root}/${git_dir}"
+  fi
+
+  local log_dir timestamp
+  log_dir="${git_dir}/branch-cleanup/logs"
+  mkdir -p "${log_dir}" || die "${EXIT_GIT_FAILED}" "failed to create log directory: ${log_dir}"
+  timestamp="$(date '+%Y%m%d-%H%M%S')"
+  log_file="${log_dir}/${timestamp}.log"
+  : >"${log_file}" || die "${EXIT_GIT_FAILED}" "failed to create log file: ${log_file}"
+
+  verbose_log "git rev-parse --show-toplevel -> ${repo_root}"
+  verbose_log "git rev-parse --git-dir -> ${git_dir}"
+  verbose_log "git branch --show-current -> ${current_branch}"
+}
+
+load_protected_patterns() {
+  ignore_file="${repo_root}/.branch-clean-ignore"
+
+  if [[ ! -e "${ignore_file}" ]]; then
+    protected_patterns=("main")
+    verbose_log "ignore file not found; using default protection: main"
+    return
+  fi
+
+  [[ -r "${ignore_file}" ]] || die "${EXIT_IGNORE_FAILED}" "cannot read ${ignore_file}"
+  verbose_log "reading ignore file: ${ignore_file}"
+
+  local line trimmed
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    [[ -z "${trimmed}" ]] && continue
+    [[ "${trimmed}" == \#* ]] && continue
+    protected_patterns+=("${trimmed}")
+  done <"${ignore_file}" || die "${EXIT_IGNORE_FAILED}" "failed to read ${ignore_file}"
+
+  if [[ "${#protected_patterns[@]}" -eq 0 ]]; then
+    protected_patterns=("main")
+    verbose_log "ignore file had no rules; using default protection: main"
+  fi
+}
+
+detect_default_branch() {
+  local origin_head configured
+
+  origin_head="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+  if [[ -n "${origin_head}" ]]; then
+    default_branch="${origin_head#origin/}"
+    if git show-ref --verify --quiet "refs/heads/${default_branch}"; then
+      verbose_log "default branch from origin/HEAD -> ${default_branch}"
+      return
+    fi
+    verbose_log "origin/HEAD points to ${default_branch}, but no local branch exists"
+  fi
+
+  configured="$(git config --get init.defaultBranch 2>/dev/null || true)"
+  if [[ -n "${configured}" ]] && git show-ref --verify --quiet "refs/heads/${configured}"; then
+    default_branch="${configured}"
+    verbose_log "default branch from init.defaultBranch -> ${default_branch}"
+    return
+  fi
+
+  if git show-ref --verify --quiet refs/heads/main; then
+    default_branch="main"
+    verbose_log "default branch fallback -> main"
+    return
+  fi
+
+  die "${EXIT_GIT_FAILED}" "could not detect a local default branch"
+}
+
+is_protected_branch() {
+  local branch="$1"
+  local pattern
+  for pattern in "${protected_patterns[@]}"; do
+    if [[ "${branch}" == ${pattern} ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+is_merged_branch() {
+  local branch="$1"
+  git merge-base --is-ancestor "${branch}" "${default_branch}" 2>/dev/null
+}
+
+classify_branches() {
+  local branch
+  local local_branches=()
+
+  while IFS= read -r branch; do
+    [[ -n "${branch}" ]] && local_branches+=("${branch}")
+  done < <(run_git for-each-ref refs/heads --format='%(refname:short)')
+
+  for branch in "${local_branches[@]}"; do
+    if [[ "${branch}" == "${current_branch}" ]]; then
+      current_skipped_branches+=("${branch}")
+      verbose_log "${branch}: skipped current branch"
+      continue
+    fi
+
+    if is_protected_branch "${branch}"; then
+      protected_branches+=("${branch}")
+      verbose_log "${branch}: skipped protected branch"
+      continue
+    fi
+
+    if is_merged_branch "${branch}"; then
+      branches_to_delete+=("${branch}")
+      verbose_log "${branch}: delete candidate, merged into ${default_branch}"
+    else
+      unmerged_branches+=("${branch}")
+      verbose_log "${branch}: skipped unmerged into ${default_branch}"
+    fi
+  done
+}
+
+delete_branches() {
+  local branch output
+  for branch in "${branches_to_delete[@]}"; do
+    verbose_log "git branch -d -- ${branch}"
+    if output="$(git branch -d -- "${branch}" 2>&1)"; then
+      deleted_branches+=("${branch}")
+      [[ "${verbose}" -eq 1 ]] && verbose_log "${output}"
+    else
+      failed_branches+=("${branch}")
+      verbose_log "${branch}: delete failed: ${output}"
+    fi
+  done
+}
+
+render_report() {
+  echo "git cleanup-branches"
+  echo "mode: ${mode}"
+  echo "repository: ${repo_root}"
+  echo "current branch: ${current_branch}"
+  echo "default branch: ${default_branch}"
+  echo
+  print_list "protected branches" "${protected_branches[@]}"
+  echo
+  print_list "protected patterns" "${protected_patterns[@]}"
+  echo
+  print_list "branches to delete" "${branches_to_delete[@]}"
+  echo
+
+  if [[ "${mode}" == "run" ]]; then
+    print_list "deleted branches" "${deleted_branches[@]}"
+    echo
+    print_list "failed branches" "${failed_branches[@]}"
+    echo
+  fi
+
+  print_list "unmerged branches" "${unmerged_branches[@]}"
+  echo
+  echo "log file: ${log_file}"
+
+  if [[ "${verbose}" -eq 1 ]]; then
+    echo
+    print_list "verbose" "${verbose_lines[@]}"
+  fi
+}
+
+write_log() {
+  {
+    echo "git cleanup-branches"
+    echo "executed at: $(date '+%Y-%m-%d %H:%M:%S %z')"
+    echo "repository: ${repo_root}"
+    echo "mode: ${mode}"
+    echo "current branch: ${current_branch}"
+    echo "default branch: ${default_branch}"
+    echo
+    write_list "protected branches" "${protected_branches[@]}"
+    echo
+    write_list "protected patterns" "${protected_patterns[@]}"
+    echo
+    write_list "delete candidates" "${branches_to_delete[@]}"
+    echo
+    write_list "deleted branches" "${deleted_branches[@]}"
+    echo
+    write_list "failed branches" "${failed_branches[@]}"
+    echo
+    write_list "unmerged branches" "${unmerged_branches[@]}"
+    if [[ "${verbose}" -eq 1 ]]; then
+      echo
+      write_list "verbose" "${verbose_lines[@]}"
+    fi
+  } >"${log_file}" || die "${EXIT_GIT_FAILED}" "failed to write log file: ${log_file}"
+}
+
+main() {
+  parse_args "$@"
+  init_repo
+  load_protected_patterns
+  detect_default_branch
+  classify_branches
+
+  if [[ "${mode}" == "run" ]]; then
+    delete_branches
+  fi
+
+  write_log
+  render_report
+
+  if [[ "${#failed_branches[@]}" -gt 0 ]]; then
+    exit "${EXIT_DELETE_FAILED}"
+  fi
+}
+
+main "$@"
